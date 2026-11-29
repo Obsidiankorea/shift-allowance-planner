@@ -1,16 +1,18 @@
 from __future__ import annotations
 import sys, os, re, csv, copy, json, math, subprocess, threading, datetime as dt
 from pathlib import Path
-from PySide6.QtCore import Qt,QDate,QLocale,QRect,QTimer,QUrl
-from PySide6.QtGui import QColor,QFont,QPainter,QKeySequence,QAction,QDesktopServices
+from PySide6.QtCore import Qt,QDate,QLocale,QRect,QTimer,QUrl,QEvent
+from PySide6.QtGui import QColor,QFont,QPainter,QKeySequence,QAction,QDesktopServices,QPixmap,QIcon,QPen,QPolygon
+from PySide6.QtCore import QPoint, QSize
 from PySide6.QtWidgets import *
 from domain import *
 from importer import import_excel
+from exporter import export_schedule, export_allowance
 from documents import render, doc_dir, doc_path, doc_target
 from version import VERSION, REPO
 from urllib.parse import quote
 import updater
-from explain import explain_html, hours_effect
+from explain import explain_html, hours_effect, hours_text, time_money, time_money_line
 from html import escape
 
 STORE=Path(os.environ.get('LOCALAPPDATA',str(Path.home()/'.local/share')))/'ShiftAllowancePlanner'/'autosave.json'
@@ -52,6 +54,14 @@ class Calendar(QCalendarWidget):
         super().__init__();self.owner=owner;self.setLocale(QLocale('ko_KR'));self.setVerticalHeaderFormat(QCalendarWidget.VerticalHeaderFormat.NoVerticalHeader);self.setGridVisible(False);self.setMinimumSize(650,450)
         nav=self.findChild(QWidget,'qt_calendar_navigationbar');self.regular=QLabel();self.regular.setObjectName('regular')
         nav.layout().insertWidget(nav.layout().indexOf(self.findChild(QToolButton,'qt_calendar_yearbutton'))+1,self.regular)
+        self.setDateEditEnabled(False)  # digits are shift shortcuts, not the built-in date typing popup
+        self.view=self.findChild(QTableView,'qt_calendar_calendarview');self.view.installEventFilter(self)
+    KEYS={Qt.Key.Key_Delete:'비',Qt.Key.Key_Backspace:'비',Qt.Key.Key_1:'주',Qt.Key.Key_2:'야',Qt.Key.Key_3:'당'}
+    def eventFilter(self,obj,ev):
+        """Del/Backspace → 비, 1 → 주, 2 → 야, 3 → 당 on the selected date (current user)."""
+        if obj is self.view and ev.type()==QEvent.Type.KeyPress and ev.key() in self.KEYS and not ev.modifiers()&~Qt.KeyboardModifier.KeypadModifier:
+            self.owner.quick_code(self.KEYS[ev.key()]);return True
+        return super().eventFilter(obj,ev)
     def paintCell(self,painter,rect,date):
         o=self.owner
         if not o.p['people']:return super().paintCell(painter,rect,date)
@@ -70,7 +80,7 @@ class Settings(QDialog):
     def __init__(self,p,parent,tab=None):
         super().__init__(parent);self.p=copy.deepcopy(p);self.setWindowTitle('사용자 · 근무주기 · 단가 · 봉급표 · 공휴일 설정');self.resize(900,680);v=QVBoxLayout(self);tabs=QTabWidget();v.addWidget(tabs)
         self.tables={}
-        datasets=[('people','사용자',['이름','직급','소속 조','호봉 (봉급표, 비우면 직접입력)','본봉 직접입력','연가보상 대상 Y/N'],[[x['name'],x['grade'],x['team'],x.get('step') or '',x.get('salary',0),'Y' if x.get('leave_comp',True) else 'N'] for x in p['people']]),('teams','4교대 주기',['조 이름','기준일 YYYY-MM-DD','순서 0=주 1=야 2=비1 3=비2'],[[k,x['anchor'],x['phase']] for k,x in p['teams'].items()]),('work_hours','근무시간',['근무 코드','산입 시간'],[[k,v] for k,v in p.get('work_hours',WORK).items()]),('leave_hours','야간연가',['구분','산입 시간'],[[k,v] for k,v in p.get('leave_hours',{'일반직 야연':15,'소방직 야연':8}).items()]),('leave_days','연가 차감일수',['연가 코드','사용 연가일수 (보상비 기회비용)'],[[k,v] for k,v in p.get('leave_days',LEAVE_DAYS).items()]),('rates','수당 단가',['직급','시간외 원/시간','야간 원/시간','휴일 원/일'],[[k,*r] for k,r in p['rates'].items()])]
+        datasets=[('people','사용자',['이름','직급','소속 조','호봉 (봉급표, 비우면 직접입력)','본봉 직접입력','연가보상 대상 Y/N'],[[x['name'],x['grade'],x['team'],x.get('step') or '',x.get('salary',0),'Y' if x.get('leave_comp',True) else 'N'] for x in p['people']]),('teams','4교대 주기',['조 이름','기준일 YYYY-MM-DD','순서 0=주 1=야 2=비1 3=비2'],[[k,x['anchor'],x['phase']] for k,x in p['teams'].items()]),('work_hours','근무시간',['근무 코드','산입 시간'],[[k,v] for k,v in p.get('work_hours',WORK).items()]),('leave_hours','야간연가',['구분','산입 시간'],[[k,v] for k,v in p.get('leave_hours',{'일반직 야연':15,'소방직 야연':8}).items()]),('leave_days','연가 차감일수',['연가 코드','사용 연가일수 ("자동" = 차감시간 ÷ 8, 예: 일반직 야연 15h = 1.875일)'],[[k,v] for k,v in p.get('leave_days',LEAVE_DAYS).items()]),('rates','수당 단가',['직급','시간외 원/시간','야간 원/시간','휴일 원/일'],[[k,*r] for k,r in p['rates'].items()])]
         for key,title,heads,rows in datasets:
             t=QTableWidget(len(rows),len(heads));t.setHorizontalHeaderLabels(heads);t.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
             for i,row in enumerate(rows):
@@ -155,8 +165,8 @@ class Settings(QDialog):
                 dt.date.fromisoformat(anchor);phase=int(phase)
                 if phase not in range(4):raise ValueError('순서는 0~3입니다.')
                 teams[name]={'anchor':anchor,'phase':phase}
-            hours={k:float(v) for k,v in rows('work_hours')};leaves={k:float(v) for k,v in rows('leave_hours')};ldays={k:float(v) for k,v in rows('leave_days') if k}
-            if any(v<0 or v>3 for v in ldays.values()):raise ValueError('연가 사용일수는 0~3일로 입력하세요.')
+            hours={k:float(v) for k,v in rows('work_hours')};leaves={k:float(v) for k,v in rows('leave_hours')};ldays={k:('자동' if v in ('자동','auto','') else float(v)) for k,v in rows('leave_days') if k}
+            if any(v!='자동' and (v<0 or v>3) for v in ldays.values()):raise ValueError('연가 사용일수는 "자동" 또는 0~3일로 입력하세요.')
             if any(v<0 or v>48 for v in list(hours.values())+list(leaves.values())):raise ValueError('시간은 0~48로 입력하세요.')
             rates={g:[float(a),float(b),float(c)] for g,a,b,c in rows('rates')}
             if any(v<0 for r in rates.values() for v in r):raise ValueError('단가는 0 이상이어야 합니다.')
@@ -164,7 +174,7 @@ class Settings(QDialog):
             for i,row in enumerate(rows('people')):
                 import uuid
                 pid=self.tables['people'].item(i,0).data(Qt.ItemDataRole.UserRole) or uuid.uuid4().hex
-                person={'id':pid}
+                person=dict(next((x for x in self.p['people'] if x['id']==pid),{}),id=pid)  # keeps grade_label/slot for the roster export
                 n,g,t,step,s,comp=row
                 if not n or g not in rates or t not in teams:raise ValueError('이름, 직급 또는 소속 조를 확인하세요.')
                 if float(s or 0)<0:raise ValueError('본봉은 0 이상입니다.')
@@ -284,6 +294,16 @@ class HtmlDialog(QDialog):
 
 def won(x):return f'{x:,.0f}원'
 
+def excel_icon(importing):
+    """Small green spreadsheet icon with an arrow: down = 가져오기, up = 내보내기."""
+    pm=QPixmap(32,32);pm.fill(Qt.GlobalColor.transparent);g=QPainter(pm);g.setRenderHint(QPainter.RenderHint.Antialiasing)
+    g.setBrush(QColor('#1d6f42'));g.setPen(Qt.PenStyle.NoPen);g.drawRoundedRect(2,4,20,24,3,3)
+    g.setPen(QPen(QColor('white'),2.4));g.drawLine(7,10,17,22);g.drawLine(17,10,7,22)
+    g.setPen(QPen(QColor('#0078d4'),3));g.drawLine(26,6,26,24)
+    tip=[QPoint(21,19),QPoint(31,19),QPoint(26,27)] if importing else [QPoint(21,11),QPoint(31,11),QPoint(26,3)]
+    g.setPen(Qt.PenStyle.NoPen);g.setBrush(QColor('#0078d4'));g.drawPolygon(QPolygon(tip));g.end()
+    return QIcon(pm)
+
 class Toast(QFrame):
     """Brief top-right overlay after each edit: net gain/loss of that edit. Clicking it opens the calculation basis."""
     def __init__(self,parent):
@@ -303,11 +323,12 @@ class HistoryDialog(QDialog):
     def __init__(self,owner):
         super().__init__(owner);self.owner=owner;self.setWindowTitle('변경 히스토리 (이번 실행)');self.resize(900,480);v=QVBoxLayout(self)
         rows=list(reversed(owner.history));self.rows=rows
-        t=QTableWidget(len(rows),7);t.setHorizontalHeaderLabels(['시각','사용자','월','변경','수당 차이','연가보상비','손익']);t.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents);t.horizontalHeader().setStretchLastSection(True)
+        t=QTableWidget(len(rows),9);t.setHorizontalHeaderLabels(['시각','사용자','월','변경','수당 차이','연가보상비','손익','근무시간','판정']);t.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents);t.horizontalHeader().setStretchLastSection(True)
         t.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers);t.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         for i,e in enumerate(rows):
             cv=e['cv']
-            for j,val in enumerate([e['time'],e['name'],f'{e["y"]}-{e["m"]:02}',e['label'],f'{cv["gain"]:+,}원',f'{(-cv["comp"]) or 0:+,.0f}원',f'{cv["net"]:+,.0f}원']):
+            tm=time_money(cv)
+            for j,val in enumerate([e['time'],e['name'],f'{e["y"]}-{e["m"]:02}',e['label'],f'{cv["gain"]:+,}원',f'{(-cv["comp"]) or 0:+,.0f}원',f'{cv["net"]:+,.0f}원',hours_text(tm) if tm['kind']!='money_only' else '0h',tm['verdict']]):
                 item=QTableWidgetItem(val);t.setItem(i,j,item)
                 if j==6:item.setForeground(QColor('#107c41' if cv['net']>0 else '#c23b46' if cv['net']<0 else '#5b6676'))
         t.cellDoubleClicked.connect(lambda r,c:owner.explain_change(rows[r]));v.addWidget(t);self.table=t
@@ -330,12 +351,17 @@ class Main(QMainWindow):
         self.user=QComboBox();self.user.setMinimumWidth(200);head.addWidget(self.user);self.user.currentIndexChanged.connect(self.refresh)
         self.summary=QLabel();self.summary.setObjectName('summary');self.summary.setTextFormat(Qt.TextFormat.RichText);head.addWidget(self.summary);head.addStretch()
         menu=QMenu(self)
-        for item in [('엑셀 가져오기',self.import_file),None,('저장',self.save,QKeySequence.StandardKey.Save),('다른 이름으로 저장',self.save_as),('불러오기',self.open_project),None,
+        for item in [('엑셀 가져오기',self.import_file),('엑셀로 내보내기 — 초과근무수당 산출내역서',self.export_allowance_file),('엑셀로 내보내기 — 근무 편성표',self.export_roster),None,('저장',self.save,QKeySequence.StandardKey.Save),('다른 이름으로 저장',self.save_as),('불러오기',self.open_project),None,
                      ('변경 히스토리',lambda:HistoryDialog(self).exec()),('업데이트 확인',lambda:self.check_update(manual=True)),('연간 CSV 내보내기',self.export_csv),('가져오기 확인사항',self.show_warnings),None,
                      ('사용자·호봉',self.choose_user),('설정',lambda:self.settings())]:
             if item is None:menu.addSeparator();continue
             act=QAction(item[0],self);act.triggered.connect(item[1]);menu.addAction(act)
             if len(item)>2:act.setShortcut(QKeySequence(item[2]));self.addAction(act)
+        b=QToolButton();b.setIcon(excel_icon(True));b.setIconSize(QSize(22,22));b.setObjectName('help');b.setToolTip('엑셀 가져오기 (근무 편성표·수당 산출표)');b.clicked.connect(self.import_file);head.addWidget(b)
+        out=QMenu(self)
+        for label,fn in [('초과근무수당 산출내역서',self.export_allowance_file),('근무 편성표',self.export_roster)]:out.addAction(label).triggered.connect(fn)
+        b=QToolButton();b.setIcon(excel_icon(False));b.setIconSize(QSize(22,22));b.setObjectName('help');b.setToolTip('엑셀로 내보내기 — 지금 달을 산출내역서 또는 근무 편성표 서식으로')
+        b.setMenu(out);b.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup);head.addWidget(b);self.export_menu=out
         b=QToolButton();b.setText('☰');b.setObjectName('help');b.setToolTip('메뉴');b.setMenu(menu);b.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup);head.addWidget(b)
         b=QToolButton();b.setText('?');b.setObjectName('help');b.setToolTip('산식과 법적 근거 (왜 시간을 공제하는지)');b.clicked.connect(lambda:DocDialog(self,'도움말','산식과 법적 근거').exec());head.addWidget(b)
         self.tabs=QTabWidget();v.addWidget(self.tabs,1);page=QWidget();row=QHBoxLayout(page);self.cal=Calendar(self);row.addWidget(self.cal,3)
@@ -345,14 +371,12 @@ class Main(QMainWindow):
         tools=QHBoxLayout();side.addLayout(tools)
         for label,fn in [('날짜 편집',self.edit_day),('수정 취소',self.reset_day),('월 조정값',self.month_adjust)]:
             b=QPushButton(label);b.clicked.connect(fn);tools.addWidget(b)
-        self.probe=spin(8,240);f=QFormLayout();f.addRow('추가 교육/근무 가정 (시간)',self.probe);side.addLayout(f);self.probe.valueChanged.connect(self.refresh)
-        self.benefit=QLabel();self.benefit.setObjectName('muted');self.benefit.setWordWrap(True);side.addWidget(self.benefit)
         self.cycleinfo=QLabel();self.cycleinfo.setObjectName('day');self.cycleinfo.setTextFormat(Qt.TextFormat.RichText);self.cycleinfo.setWordWrap(True);side.addWidget(self.cycleinfo);self.cycleinfo.linkActivated.connect(lambda _:self.show_detail('cycle'))
         card=QFrame();card.setObjectName('refcard');g=QGridLayout(card);g.setContentsMargins(10,10,6,10);side.addWidget(card)
         self.refinfo=QLabel();self.refinfo.setTextFormat(Qt.TextFormat.RichText);self.refinfo.setWordWrap(True);g.addWidget(self.refinfo,0,0);self.refinfo.linkActivated.connect(lambda _:self.show_detail('ref'));g.setColumnStretch(0,1)
         b=QToolButton();b.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_DirOpenIcon));b.setToolTip('비교할 저장파일 선택');b.setAutoRaise(True);b.clicked.connect(self.choose_ref);g.addWidget(b,0,1,Qt.AlignmentFlag.AlignTop|Qt.AlignmentFlag.AlignRight)
         side.addStretch();self.tabs.addTab(page,'월간 달력')
-        self.annual=QTableWidget(12,9);self.annual.setHorizontalHeaderLabels(['월','초과 인정시간','예상 수당','추가시간 반영 후','추가 실익','연가 손익 (보상비 차감)','주야비비 대비 손익','저장파일 대비 손익','근무표 출처']);self.annual.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch);self.annual.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers);self.annual.cellDoubleClicked.connect(lambda r,c:self.cal.setCurrentPage(self.cal.yearShown(),r+1));self.tabs.addTab(self.annual,'월별 교육·근무·연가 실익')
+        self.annual=QTableWidget(12,7);self.annual.setHorizontalHeaderLabels(['월','초과 인정시간','예상 수당','연가 손익 (보상비 차감)','주야비비 대비 손익','저장파일 대비 손익','근무표 출처']);self.annual.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch);self.annual.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers);self.annual.cellDoubleClicked.connect(lambda r,c:self.cal.setCurrentPage(self.cal.yearShown(),r+1));self.tabs.addTab(self.annual,'월별 손익')
         self.notice=QLabel();self.notice.setObjectName('muted');self.notice.setWordWrap(True);v.addWidget(self.notice)
         self.cal.currentPageChanged.connect(self.refresh);self.cal.selectionChanged.connect(self.refresh_details);self.cal.activated.connect(self.edit_day)
         self.toast=Toast(root);self.toast.on_click=self.explain_change
@@ -365,15 +389,14 @@ class Main(QMainWindow):
     def refresh(self,*args):
         if not self.p['people']:return
         y,m=self.cal.yearShown(),self.cal.monthShown();person=self.person();pid=person['id'];self.holidays=holiday_map(self.p,y)
-        r=calculate(self.p,pid,y,m);n=calculate(self.p,pid,y,m,True,self.probe.value());invalid=bool(r['unknown'])
+        r=calculate(self.p,pid,y,m);invalid=bool(r['unknown'])
         color='#c23b46' if r['signed']<0 else '#107c41'
         self.summary.setText(f'예상 수당 <b>{r["pay"]:,}원</b> &nbsp;·&nbsp; 차감 후 초과 <b style="color:{color}">{r["signed"]:+g}시간</b>' if not invalid else '<b style="color:#c23b46">미등록 근무코드가 있습니다 — 날짜를 수정하세요</b>')
-        self.benefit.setText(f'→ 수당 {n["pay"]-r["pay"]:+,}원'+(f' · 초과가 {r["signed"]:+g}시간이라 {-r["signed"]:g}시간을 먼저 채워야 시간외가 늘어납니다' if r['signed']<0 else ''))
         ref=self.ref_project()
         for month in range(1,13):
-            a=calculate(self.p,pid,y,month);b=calculate(self.p,pid,y,month,True,self.probe.value());source='엑셀' if has_roster(self.p,pid,y,month) else '4교대 자동 생성'
+            a=calculate(self.p,pid,y,month);source='엑셀' if has_roster(self.p,pid,y,month) else '4교대 자동 생성'
             lv=month_leave_value(self.p,pid,y,month);cc=change_value(self.p,pid,y,month,'cycle');cv=file_change_value(self.p,pid,y,month,ref) if ref else None
-            vals=[f'{month}월',f'{a["signed"]:+g} h',f'{a["pay"]:,}원',f'{b["pay"]:,}원',f'{b["pay"]-a["pay"]:+,}원',f'{lv["net"]:+,.0f}원 (연가 {lv["days"]:g}일)' if lv else '',f'{cc["net"]:+,.0f}원 ({len(cc["changed"])}일)' if cc['changed'] else '',f'{cv["net"]:+,.0f}원 ({len(cv["changed"])}일)' if cv and (cv['changed'] or cv['net']) else '',source]
+            vals=[f'{month}월',f'{a["signed"]:+g} h',f'{a["pay"]:,}원',f'{lv["net"]:+,.0f}원 (연가 {lv["days"]:g}일)' if lv else '',f'{cc["net"]:+,.0f}원 · 근무 {hours_text(time_money(cc))} ({len(cc["changed"])}일)' if cc['changed'] else '',f'{cv["net"]:+,.0f}원 · 근무 {hours_text(time_money(cv))} ({len(cv["changed"])}일)' if cv and (cv['changed'] or cv['net']) else '',source]
             for col,value in enumerate(vals):self.annual.setItem(month-1,col,QTableWidgetItem(value))
         notes=([f'수당 단가는 {self.p["rate_year"]}년 기준입니다 (설정에서 변경).'] if y!=self.p['rate_year'] else [])+self.p.get('warnings',[])[:2];self.notice.setText('\n'.join(notes))
         self.cal.regular.setText(f'정규근무 {r["base_days"]}일 · {r["base_days"]*8}시간');self.cycleinfo.setText(self.cycle_html(person,y,m));self.refinfo.setText(self.ref_html(person,y,m))
@@ -394,7 +417,7 @@ class Main(QMainWindow):
             elif not salary_of(person,self.p)[0]:out+=f'<div>연가 {cv["leave_days"]:+g}일 <span style="{muted}">(호봉·본봉을 넣으면 보상비 반영)</span></div>'
             else:out+=f'<div>연가 {cv["leave_days"]:+g}일 → 연가보상비 <b>{-cv["comp"]:+,.0f}원</b></div>'
         color='#107c41' if cv['net']>0 else '#c23b46' if cv['net']<0 else '#5b6676';verdict='이득' if cv['net']>0 else '손해' if cv['net']<0 else '차이 없음'
-        return out+f'<div style="font-size:15px;font-weight:700;color:{color}">= {cv["net"]:+,.0f}원 {verdict}{DETAIL_LINK}</div>'
+        return out+f'<div style="font-size:15px;font-weight:700;color:{color}">= {cv["net"]:+,.0f}원 {verdict}{DETAIL_LINK}</div>'+(time_money_line(cv) if cv.get('worked') or cv.get('worked_night') else '')
     def cycle_html(self,person,y,m):
         head='<div style="font-weight:600">주야비비 원형 대비 <span style="font-weight:400;color:#5b6676">· 연가·근무교환을 전혀 안 했을 때와 비교</span></div>'
         return self.diff_html(head,change_value(self.p,person['id'],y,m,'cycle'),person,'주야비비와 다른 날짜가 없습니다.')
@@ -445,7 +468,7 @@ class Main(QMainWindow):
                 f'<div style="color:#5b6676;margin-top:6px">시간외 {won(r["overtime"])} · 야간 {r["night"]:g}h {won(r["night_pay"])} · 휴일 {r["holiday"]:g}일 {won(r["holiday_pay"])}</div>')
     def leave_html(self,person,d,code):
         """Annual-leave day only: pay from the leave credit vs. 연가보상비 forgone by using it."""
-        if code in LEAVE and leave_days(self.p,code)<=0:return '<div style="color:#5b6676">특별휴가·공가·병가는 연가일수를 차감하지 않아 연가보상비와 비교하지 않습니다.</div>'
+        if code in LEAVE and leave_days(self.p,code,person)<=0:return '<div style="color:#5b6676">특별휴가·공가·병가는 연가일수를 차감하지 않아 연가보상비와 비교하지 않습니다.</div>'
         lv=leave_value(self.p,person['id'],d)
         if lv is None:return ''
         out=f'<div style="font-weight:600;margin-top:6px">연가 쓸 때 vs 안 쓰고 비울 때 <span style="font-weight:400;color:#5b6676">(연가 {lv["days"]:g}일)</span></div>'
@@ -482,15 +505,13 @@ class Main(QMainWindow):
         net=cv['net'];color='#107c41' if net>0 else '#c23b46' if net<0 else '#5b6676';word='실익' if net>0 else '손해' if net<0 else '변동 없음'
         self.toast.popup(entry,f'<div style="font-size:20px;font-weight:700;color:{color}">{net:+,.0f}원 {word}</div><div style="color:#5b6676">{escape(name)} · {m}월 · {escape(label)}</div>'+self.hours_line(cv)+'<div style="color:#0078d4">눌러서 계산 근거 보기</div>')
     def hours_line(self,cv):
-        """Toast line when the negative overtime balance absorbed a big part of the change in worked hours."""
+        """Toast lines: time and money together, then why when the negative overtime balance absorbed the hours."""
+        out=time_money_line(cv) if abs(cv.get('worked',0))>=0.5 or abs(cv.get('worked_night',0))>=0.5 else ''
         h=hours_effect(cv)
-        if not h or abs(h['absorbed'])<1:return ''
-        if h['hours']<0:
-            per=f' · 줄인 1시간당 {-cv["net"]/-h["hours"]:,.0f}원' if cv['net']<0 else ''
-            text=f'근무 {-h["hours"]:g}h 감소, 시간외 반영은 {-h["paid"]:g}h뿐{per}<br>초과가 마이너스라 근무를 줄인 것에 비해 손해가 작습니다'
-        else:
-            text=f'근무 {h["hours"]:g}h 증가, 시간외 반영은 {h["paid"]:g}h뿐<br>늘린 근무가 초과 마이너스를 메우는 데 쓰였습니다'
-        return f'<div style="color:#1f5f99">{text}</div>'
+        if h and abs(h['absorbed'])>=1:
+            why=f'시간외 반영은 {abs(h["paid"]):g}h뿐 (초과 {h["before"]:+g} → {h["after"]:+g}h, 나머지는 마이너스로 흡수)'
+            out+=f'<div style="color:#5b6676">{why}</div>'
+        return out
     def explain_change(self,entry):
         HtmlDialog(self,'수정 손익 계산 근거',explain_html(entry['after'],entry['pid'],entry['y'],entry['m'],entry['cv'],f'수정 전 ({entry["label"]})','이번 수정 바로 직전의 달력과 설정입니다.'),(860,820)).exec()
     def persist(self):
@@ -501,6 +522,49 @@ class Main(QMainWindow):
         if dlg.exec():
             before=copy.deepcopy(self.p);pid=self.person()['id'];new=dlg.result_event();self.p['overrides'].setdefault(pid,{})[str(d)]=new;self.persist();self.refresh()
             self.record_change(f'{d.month}/{d.day} {old["code"]}→{new["code"]}' if old['code']!=new['code'] else f'{d.month}/{d.day} {new["code"]} 수정',before,pid,d.year,d.month)
+    def quick_code(self,code):
+        """Keyboard shortcut on the selected date: set 비/주/야/당 (keeps added education/travel hours and memo)."""
+        d=self.cal.selectedDate().toPython();person=self.person();pid=person['id'];old=event(self.p,person,d)
+        if old['code']==code and set(old)<={'code','memo'}:return
+        before=copy.deepcopy(self.p);new={k:v for k,v in old.items() if k in ['education','travel','extra','activity','deduction','memo']};new['code']=code
+        base=event(self.p,person,d,False)
+        if new==base:self.p['overrides'].get(pid,{}).pop(str(d),None)  # back to the original roster: no override needed
+        else:self.p['overrides'].setdefault(pid,{})[str(d)]=new
+        self.persist();self.refresh();self.record_change(f'{d.month}/{d.day} {old["code"]}→{code}',before,pid,d.year,d.month)
+    def export_path(self,title,kind):
+        y,m=self.cal.yearShown(),self.cal.monthShown();name=f'{y}년 {m}월 {kind} (수정안).xlsx'
+        path,_=QFileDialog.getSaveFileName(self,title,os.path.join(os.path.dirname(self.path),name) if self.path else name,'Excel (*.xlsx)')
+        return y,m,path
+    def show_export(self,info,path,details=''):
+        box=QMessageBox(self);box.setWindowTitle('엑셀로 내보내기');box.setText(info)
+        if details:box.setDetailedText(details)
+        opn=box.addButton('파일 열기',QMessageBox.ButtonRole.AcceptRole);box.addButton('닫기',QMessageBox.ButtonRole.RejectRole);box.exec()
+        if box.clickedButton()==opn:QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+    def export_roster(self):
+        """Shown month, every person with edits, in the 근무 편성표 layout (서식/근무편성표 서식.xlsx)."""
+        y,m,path=self.export_path('근무 편성표로 내보내기','근무 편성표')
+        if not path:return
+        try:r=export_schedule(self.p,y,m,path)
+        except Exception as e:return QMessageBox.critical(self,'내보내기 실패',str(e))
+        info=f'{y}년 {m}월 근무 편성표를 저장했습니다.\n{path}'
+        if len(self.p['teams'])<4:info+=f'\n\nℹ️ 이 파일에는 {r["people"]}명만 있어 그 사람의 근무만 채웠습니다. 전체 편성표는 근무 편성표 엑셀을 먼저 가져온 뒤 내보내세요.'
+        if r['vacant']:info+=f'\n\n⚠️ 빈 자리 {r["vacant"]}칸: 수정으로 빠졌는데 대신 서는 사람이 없는 근무입니다.'
+        if r['extra']:info+=f'\n⚠️ 정원보다 많이 선 근무 {r["extra"]}건은 비고에 "추가 근무"로 적었습니다.'
+        self.show_export(info,path)
+    def export_allowance_file(self):
+        """Shown month, every person with edits, as the 초과근무수당 산출내역서 (서식/초과근무수당 산출내역서 서식.xlsx)."""
+        y,m,path=self.export_path('초과근무수당 산출내역서로 내보내기','초과근무수당 산출내역서')
+        if not path:return
+        try:r=export_allowance(self.p,y,m,path,self.person())
+        except Exception as e:return QMessageBox.critical(self,'내보내기 실패',str(e))
+        info=f'{y}년 {m}월 초과근무수당 산출내역서({r["rows"]}명)를 저장했습니다.\n{path}\n\nExcel에서 열면 서식의 산식으로 수당이 계산됩니다.'
+        if len(self.p['teams'])<4:info+=f'\nℹ️ 이 파일에는 {r["rows"]}명만 있습니다. 전체 인원은 근무 편성표·산출표 엑셀을 먼저 가져온 뒤 내보내세요.'
+        diff=[x for x in r['people'] if x['mismatch']];issues=[x for x in r['people'] if x['issues']]
+        if not diff:info+=f'\n\n✓ 엑셀 산식으로 계산한 결과가 앱 계산과 모두 같습니다 ({r["rows"]}명).'
+        else:info+=f'\n\n⚠️ 엑셀 산식 결과가 앱과 다른 사람 {len(diff)}명: '+', '.join(x['name'] for x in diff)+'\n아래 "자세히"에 이유가 있습니다.'
+        details='\n'.join(f'{x["name"]}: '+' · '.join(x['mismatch'])+(' — '+'; '.join(x['issues']) if x['issues'] else '') for x in diff)
+        details+=('\n\n' if details else '')+'\n'.join(f'{x["name"]}: '+'; '.join(x['issues']) for x in issues if not x['mismatch'])
+        self.show_export(info,path,details.strip())
     def reset_day(self):
         d=self.cal.selectedDate().toPython();pid=self.person()['id']
         if str(d) not in self.p['overrides'].get(pid,{}):return
@@ -664,7 +728,7 @@ class Main(QMainWindow):
 
 STYLE='''QWidget {font-family: "Malgun Gothic", "Noto Sans CJK KR", sans-serif; font-size: 13px; color:#243247;} QMainWindow, QDialog {background:#f4f6fa;} QLabel#title {font-size:26px;font-weight:700;padding:4px;} QLabel#card {background:white;border:1px solid #e1e6ed;border-radius:10px;padding:15px;font-size:17px;font-weight:600;} QPushButton {background:#ffffff;border:1px solid #ced6e1;border-radius:6px;padding:9px 13px;} QPushButton:hover {background:#e8f2ff;border-color:#0078d4;} QComboBox,QLineEdit,QSpinBox,QDoubleSpinBox {background:white;border:1px solid #cbd5e1;border-radius:5px;padding:6px;} QTabWidget::pane {background:white;border:1px solid #e1e6ed;border-radius:8px;} QTabBar::tab {padding:12px 20px;} QTabBar::tab:selected {color:#0078d4;background:white;} QCalendarWidget QWidget#qt_calendar_navigationbar {background:#edf3fa;} QCalendarWidget QToolButton {color:#243247;padding:8px;} QWidget#side {background:white;} QLabel#regular {color:#0078d4;font-weight:600;padding-left:14px;} QLabel#day {background:#f7f9fc;border:1px solid #e1e6ed;border-radius:8px;padding:10px;} QFrame#refcard {background:#f7f9fc;border:1px solid #e1e6ed;border-radius:8px;} QLabel#muted {color:#5b6676;} QToolButton#help {background:white;border:1px solid #ced6e1;border-radius:16px;min-width:32px;min-height:32px;font-size:16px;font-weight:700;color:#0078d4;} QToolButton#help:hover {background:#e8f2ff;border-color:#0078d4;} QToolButton#help::menu-indicator {image:none;width:0px;} QLabel#summary {font-size:15px;padding-left:14px;} QFrame#toast {background:white;border:1px solid #cfd8e3;border-radius:10px;} QTableWidget {background:white;gridline-color:#edf0f5;} QHeaderView::section {background:#edf3fa;border:0;padding:10px;}'''
 def selftest(out):
-    """Packaged-build check (`--selftest <file.json>`): Korean holidays, a calculation, help text and a window render.
+    """Packaged-build check (`--selftest <file.json>`): Korean holidays, a calculation, help text, a window render and the roster export.
     Uses a temporary folder so the real autosave and prefs are never touched."""
     global STORE
     import tempfile, traceback
@@ -674,6 +738,8 @@ def selftest(out):
         w=Main();w.resize(1200,900);hs=holiday_map(w.p,2026);r=calculate(w.p,'demo',2026,10)
         w.grab().save(str(Path(out).with_suffix('.png')))
         result={'holidays_2026':len(hs),'chuseok':hs.get('2026-09-25'),'pay_2026_10':r['pay'],'salary_year':salary_table(w.p)[0],'help_chars':len(render('도움말')[0]),'intro_chars':len(render('시작 안내')[0]),'docs':len(list(doc_dir().glob('*.md'))),'version':VERSION,'title':w.windowTitle()}
+        result['export_rows']=export_schedule(w.p,2026,10,str(STORE.with_name('export.xlsx')))['rows']  # 서식/ templates found next to the EXE
+        a=export_allowance(w.p,2026,10,str(STORE.with_name('allowance.xlsx')));result['allowance_rows']=a['rows'];result['allowance_mismatch']=sum(bool(x['mismatch']) for x in a['people'])
         u=updater.check(timeout=8);result['update']={k:u.get(k) for k in ['ok','latest','newer','error']}  # HTTPS from inside the EXE; offline is reported, not failed
     except Exception:result={'error':traceback.format_exc()}
     Path(out).write_text(json.dumps(result,ensure_ascii=False),encoding='utf-8')

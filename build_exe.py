@@ -24,6 +24,8 @@ def selftest(folder):
     if 'error' in result:sys.exit('self-test failed inside the EXE:\n'+result['error'])
     if result.get('chuseok')!='추석' or not result.get('pay_2026_10'):sys.exit('self-test failed: Korean holidays or calculation missing in the EXE')
     if not result.get('docs') or result.get('intro_chars',0)<1000:sys.exit('self-test failed: guide documents (문서/) missing or not rendered in the EXE')
+    if result.get('export_rows')!=62:sys.exit('self-test failed: 근무 편성표 export (서식/ template) did not work in the EXE')
+    if result.get('allowance_rows')!=1 or result.get('allowance_mismatch'):sys.exit('self-test failed: 초과근무수당 산출내역서 export did not work in the EXE')
     return result
 
 def sync_docs_back():
@@ -68,6 +70,7 @@ def main():
                            str(ROOT/'app.py')],cwd=ROOT)
     built=STAGE/NAME;shutil.copy2(ROOT/'사용설명서.txt',built/'사용설명서.txt')
     shutil.copytree(ROOT/'문서',built/'문서')  # editable guide documents live next to the EXE, not inside _internal
+    shutil.copytree(ROOT/'서식',built/'서식')  # blank 근무 편성표 layout used by 엑셀로 내보내기 (exporter.template_path)
     print('selftest:',json.dumps(selftest(built),ensure_ascii=False))
     # A stray empty 'numpy' folder (seen on another PC) must not break start-up; importer.py blocks openpyxl's optional numpy import.
     fake=built/'_internal'/'numpy';fake.mkdir(exist_ok=True)

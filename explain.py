@@ -54,6 +54,39 @@ def hours_sentence(cv):
     per=f' 늘린 근무 1시간당 실익은 약 {won(cv["net"]/h["hours"])}입니다(시간외 단가 {won(h["rate"])}).' if cv['net']>0 else ''
     return f'근무를 {h["hours"]:g}시간 늘렸지만 시간외로 받는 것은 {h["paid"]:g}시간뿐입니다({move}, 나머지는 마이너스를 메우는 데 쓰임).'+per
 
+def time_money(cv):
+    """Time and money of a change together. Hours actually worked (leave days count 0) are split into 야간 (22~06시,
+    the 야간수당 hours: an all-night shift is harder) and 일반. Their 제값 = 일반 × 시간외 단가 + 야간 × (시간외 단가 +
+    야간 단가), i.e. what the pay rules give for those hours; the net is judged against it (within one 시간외 hour = 제값)."""
+    dt=cv.get('worked',0.);dn=cv.get('worked_night',0.);dd=dt-dn;net=cv['net'];ot,nr=cv['after']['rates'][0],cv['after']['rates'][1]
+    value=dd*ot+dn*(ot+nr);t=dict(worked=dt,night=dn,day=dd,net=net,value=value,rate=ot,night_rate=nr)
+    if (abs(dt)<0.5 and abs(dn)<0.5) or abs(value)<ot/2:return dict(t,kind='money_only',verdict='근무 부담 변화 없음, 금액만 달라짐')
+    night_led=(dt>0)!=(value>0)  # e.g. a night shift traded for a longer day shift: more hours, less night
+    if value<0 and net>=0:return dict(t,kind='both_gain',verdict=('야간을 줄여 ' if night_led else '')+('시간·금액 모두 이득' if net>0 else '시간 이득 (금액은 그대로)'))
+    if value>0 and net<=0:return dict(t,kind='both_loss',verdict=('야간이 늘어 ' if night_led else '')+('시간·금액 모두 손해' if net<0 else '시간 손해 (금액은 그대로)'))
+    if value<0:
+        lost,fair=-net,-value
+        if lost<fair-ot:verdict=f'줄인 근무의 제값 {won(fair)}보다 덜 줄어 시간 대비 손해가 작음'
+        elif lost>fair+ot:verdict=f'줄인 근무의 제값 {won(fair)}보다 {won(lost-fair)} 더 줄어 시간 대비 손해가 큼'
+        else:verdict=f'제값만큼 줄어듦 (줄인 근무의 제값 {won(fair)})'
+        return dict(t,kind='less_work_less_pay',verdict=verdict)
+    if net>value+ot:verdict=f'늘린 근무의 제값 {won(value)}보다 {won(net-value)} 더 받음'
+    elif net<value-ot:verdict=f'늘린 근무의 제값 {won(value)}보다 {won(value-net)} 적게 받음'
+    else:verdict=f'제값 (늘린 근무를 시간외·야간 단가대로 받음, 제값 {won(value)})'
+    return dict(t,kind='more_work_more_pay',verdict=verdict)
+
+def hours_text(t):
+    """'+24.5시간 (야간 +8 · 일반 +16.5)'"""
+    return f'{t["worked"]:+g}시간'+(f' (야간 {t["night"]:+g} · 일반 {t["day"]:+g})' if abs(t['night'])>=0.5 else '')
+
+TM_COLOR={'both_gain':'#107c41','both_loss':'#c23b46'}
+
+def time_money_line(cv):
+    """One HTML line: 근무 ±h · 금액 ±원 → verdict."""
+    t=time_money(cv);color=TM_COLOR.get(t['kind'],'#1f5f99')
+    if t['kind']=='money_only':return f'<div style="color:#5b6676">근무 부담 변화 없음 · 금액 {t["net"]:+,.0f}원</div>'
+    return f'<div style="color:{color}">근무 {hours_text(t)} · 금액 {t["net"]:+,.0f}원 → <b>{t["verdict"]}</b></div>'
+
 def _hours_note(b,a):
     if b['signed']<0 and a['signed']<0:
         return f'두 경우 모두 초과시간이 마이너스({b["signed"]:+g} → {a["signed"]:+g})라 시간외수당은 0원입니다. 늘거나 줄어든 시간은 마이너스 칸을 채우거나 비우는 데만 쓰여 돈으로 바뀌지 않습니다.'
@@ -69,7 +102,7 @@ def explain_html(p,pid,year,month,cv,base_name,base_desc):
     out=f'<h2 style="margin:0 0 4px">{year}년 {month}월 · {escape(person["name"])} · 손익 계산 근거</h2>'
     color='#107c41' if cv['net']>0 else '#c23b46' if cv['net']<0 else '#5b6676'
     extra=hours_sentence(cv)
-    out+=f'<div style="background:#f4f6fa;padding:10px;margin:8px 0"><span style="font-size:18px;font-weight:700;color:{color}">{signed_won(cv["net"])}</span> &nbsp; {_summary(cv)}'+(f'<br><span style="color:#1f5f99">{extra}</span>' if extra else '')+'</div>'
+    out+=f'<div style="background:#f4f6fa;padding:10px;margin:8px 0"><span style="font-size:18px;font-weight:700;color:{color}">{signed_won(cv["net"])}</span> &nbsp; {_summary(cv)}'+(f'<br><span style="color:#1f5f99">{extra}</span>' if extra else '')+time_money_line(cv)+'</div>'
     out+=f'<h3>무엇을 비교했나</h3><p><b>기준</b>: {escape(base_name)} — {base_desc}<br><b>지금</b>: 현재 달력 (저장하지 않은 수정 포함)</p>'
 
     rows=[]
@@ -109,9 +142,21 @@ def explain_html(p,pid,year,month,cv,base_name,base_desc):
     rows=[['연가 사용일수',f'{cv["leave_before"]:g}일',f'{cv["leave_after"]:g}일',f'{cv["leave_days"]:+g}일'],
           ['연가보상비 영향','','',f'<b>{signed_won(-cv["comp"])}</b>']]
     out+=f'<p>{daily_line}</p>'+_table(['항목','기준','지금','차이'],rows)
-    out+='<p style="color:#5b6676">연가 사용일수는 연가(주연·야연·당연)만 셉니다. 특별휴가·공가·병가는 연가를 줄이지 않아 보상비와 관계없습니다.</p>'
+    out+='<p style="color:#5b6676">연가 사용일수 = 연가로 차감되는 시간 ÷ 8시간입니다. 주연 8시간은 1일, 일반직 야연 15시간은 1.875일(연가보상비도 15/8일분), 소방 야연 8시간은 1일입니다. 연가(주연·야연·당연)만 세며, 특별휴가·공가·병가는 연가를 줄이지 않아 보상비와 관계없습니다.</p>'
 
     out+='<h3>④ 최종 손익</h3>'+_table(['항목','금액'],[['수당 차이 (②)',signed_won(cv['gain'])],['연가보상비 영향 (③)',signed_won(-cv['comp'])],[f'<b>= 손익</b>',f'<b style="color:{color}">{signed_won(cv["net"])}</b>']])
+    t=time_money(cv)
+    nb,na=cv.get('worked_night_before',0.),cv.get('worked_night_after',0.)
+    out+='<h3>⑤ 시간과 금액 종합</h3>'+_table(['항목','기준','지금','차이'],[
+        ['일반 근무시간',hours(cv['worked_before']-nb),hours(cv['worked_after']-na),f'{t["day"]:+g}시간'],
+        ['야간 근무시간 (22~06시, 야간수당 붙는 밤샘 시간)',hours(nb),hours(na),f'{t["night"]:+g}시간'],
+        ['실제 근무시간 합계 (연가·특가·공가·병가는 0)',hours(cv['worked_before']),hours(cv['worked_after']),f'{cv["worked"]:+g}시간'],
+        [f'근무 제값 = 일반 × 시간외 단가 {won(t["rate"])} + 야간 × (시간외 {won(t["rate"])} + 야간 {won(t["night_rate"])})','','',signed_won(t['value'])],
+        ['손익 (④)','','',signed_won(cv['net'])]])
+    out+=(f'<p><b>{t["verdict"]}</b>.</p><p>야간(22~06시)은 밤샘이라 같은 1시간이라도 더 힘듭니다. 그래서 시간을 그냥 더하지 않고 수당 단가로 값을 매겨 비교합니다: '
+          '일반 1시간 = 시간외 단가, 야간 1시간 = 시간외 단가 + 야간 단가 (규정이 그 시간에 주는 값). 근무 부담(제값)이 줄면서 금액이 늘거나 그대로면 시간·금액 모두 이득, '
+          '늘면서 금액이 줄면 둘 다 손해입니다. 같은 방향이면 손익을 제값과 견주어, 차이가 시간외 1시간분 이내면 제값(월 소수점 버림 정도의 차이), '
+          '더 받으면 시간 대비 실익, 덜 받으면 일부가 마이너스를 메우거나 공제로 빠진 것입니다.</p>')
     out+=('<p style="color:#5b6676">참고: 계획용 계산입니다. 월 시간 소수점 버림·10원 미만 버림은 제공된 엑셀 산식을 따랐고, 연가보상비는 원 미만을 반올림해 표시했습니다. '
           '실제 연가보상비는 보상 한도 일수, 지급 기준일 당시 호봉, 기관 지침에 따라 달라질 수 있습니다. 근거는 상단 ? 도움말을 보세요.</p>')
     return out
