@@ -96,6 +96,7 @@ GUI: QT_QPA_PLATFORM=offscreen으로 메인창 렌더링, 설정 대화상자 �
 5. 릴리스 첨부 파일은 영문 이름 `shift-allowance-planner_v<VERSION>.zip`으로 올린다 (GitHub가 한글을 지워 `_v1.8.0.zip`이 됐던 문제). 업데이트는 이름과 무관하게 첫 `.zip` 첨부를 받는다.
 6. 공개 저장소이므로 커밋 작성자는 저장소 로컬 설정 `Obsidiankorea <…@users.noreply.github.com>`을 쓴다 (전역 git 설정의 실명·기관 이메일 노출 방지). 코드·문서·예시 화면에 실제 직원 이름·본봉을 넣지 않는다. 실제 엑셀 대조 테스트의 확인용 이름은 환경변수 `TEST_MAIN_PERSON`으로만 준다.
 7. git 저장소에는 `.gitignore`로 실제 근무 데이터(`*.xlsx`, 루트 `*.json` 저장 시나리오)와 `배포/`, `build/`를 올리지 않는다.
+8. CI: `.github/workflows/build-windows.yml`이 main 푸시·`v*` 태그·PR·수동 실행 때 Windows 러너에서 테스트와 `build_exe.py`(자체 점검 포함)를 돌려 `배포/교대근무수당플래너/`를 아티팩트 `shift-allowance-planner_v<VERSION>_windows_<sha>`로 올린다. 릴리스 게시는 하지 않는다. 내보내기 서식 `서식/*.xlsx`는 `.gitignore` 예외로 커밋되어야 한다 (이름·메모·작성자 정보를 지운 빈 서식만; 실제 근무 엑셀은 계속 제외).
 
 ## 연례 봉급표 갱신 절차 (AI/개발자용)
 

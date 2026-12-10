@@ -62,7 +62,7 @@ python -m venv .venv
 .venv\Scripts\python app.py
 ```
 
-EXE는 PyInstaller로 만듭니다 (`build_exe.cmd` → `build_exe.py`). 빌드 직후 EXE를 점검 모드로 실행해 한국 공휴일(추석)·10월 계산·도움말·창 그리기·산출내역서와 근무 편성표 내보내기가 되는지 확인합니다. 이 점검은 임시 폴더를 쓰므로 실제 작업 데이터를 건드리지 않습니다.
+EXE는 PyInstaller로 만듭니다 (`build_exe.cmd` → `build_exe.py`). 빌드 직후 EXE를 점검 모드로 실행해 한국 공휴일(추석)·10월 계산·도움말·창 그리기·산출내역서와 근무 편성표 내보내기가 되는지 확인합니다. 이 점검은 임시 폴더를 쓰므로 실제 작업 데이터를 건드리지 않습니다. GitHub Actions(`Windows EXE 빌드`)도 main에 푸시할 때마다 같은 빌드·점검을 Windows 러너에서 돌리고, 결과 폴더를 실행 페이지의 Artifacts에서 내려받을 수 있게 올립니다.
 
 ## 월별 계획과 저장
 
