@@ -1,0 +1,65 @@
+# Windows EXE 빌드: build_exe.py(PyInstaller + EXE 자체 점검)를 GitHub Actions Windows 러너에서 돌리고
+# 결과 폴더(교대근무수당플래너/)를 Actions 아티팩트로 올린다. 릴리스 게시(--release)는 하지 않는다.
+name: Windows EXE 빌드
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      PYTHONUTF8: '1'            # 한글 파일명·출력 (러너 기본 코드페이지는 cp1252)
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 서식 파일 확인
+        shell: bash
+        run: |
+          for f in '서식/근무편성표 서식.xlsx' '서식/초과근무수당 산출내역서 서식.xlsx'; do
+            if [ ! -f "$f" ]; then
+              echo "::error::$f 가 저장소에 없습니다. 이름을 지운 빈 서식을 커밋해야 EXE 내보내기·자체 점검이 동작합니다 (.gitignore의 !서식/*.xlsx 예외)."
+              exit 1
+            fi
+          done
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-build.txt
+
+      - name: 의존성 설치
+        run: python -m pip install -r requirements.txt -r requirements-build.txt
+
+      - name: 테스트
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m unittest discover -s tests -v
+
+      - name: 버전
+        id: ver
+        shell: bash
+        run: echo "version=$(python -c 'from version import VERSION;print(VERSION)')" >> "$GITHUB_OUTPUT"
+
+      - name: EXE 빌드 및 자체 점검
+        run: python build_exe.py
+
+      - name: 아티팩트 업로드
+        uses: actions/upload-artifact@v4
+        with:
+          name: shift-allowance-planner_v${{ steps.ver.outputs.version }}_windows_${{ github.sha }}
+          path: 배포/교대근무수당플래너/
+          if-no-files-found: error
+          retention-days: 30
